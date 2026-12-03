@@ -14,7 +14,7 @@ in the same language, built on an 8 GB RTX 5050 laptop (plus rented GPUs for the
 | phase | what | status |
 |---|---|---|
 | 1 | Omni Thinker learns to hear Darija (then fr/ar) | code ready, waiting for model download |
-| 2 | pick the open codec (Mimi / SNAC) by round-trip tests on dz/fr/ar clips — `codec/bench_codecs.py` | code ready |
+| 2 | pick the open codec (Mimi / SNAC) by round-trip tests on dz/fr/ar clips — `codec/bench_codecs.py` | done: **Mimi** (see below) |
 | 3 | train the voice (Talker) on codec tokens of dz/fr/ar data | next |
 | 4 | condition the Talker on Thinker hidden states (one model, low latency) | later |
 | 5 | dialogue data (generated Darija conversations, voiced by our TTS) | later |
@@ -71,6 +71,41 @@ Every prepared clip carries `lang` = `dz` / `fr` / `ar`. Prepared audio lives ou
 Downloads use `common/robust_download.py` (byte-range parts, resume across restarts, SHA-256 check)
 because this connection resets every few minutes and huggingface_hub discards partial files on
 retry. `fetch_queue.ps1` runs the long queue (Omni-7B, then the rest of the data) detached.
+
+## Codec benchmark (2026-12-03, `codec/bench_codecs.py`, 30 clips per language)
+
+Round trip audio → codec tokens → audio, judged by Whisper-large-v3-turbo. dCER = extra character
+error on the reconstruction vs the original (median per clip; Darija excludes 4 clips where Whisper
+loops on the *original*, Whisper is a weak Darija judge). spkSim = WavLM x-vector cosine.
+
+| codec | tokens/s | dCER Darija | dCER MSA (CV / ClArTTS) | dCER French | spkSim (dz/ar/fr) |
+|---|---|---|---|---|---|
+| Mimi 8 codebooks | 100 | +0.104 | +0.133 / +0.023 | +0.000 | 0.95 / 0.96 / 0.97 |
+| **Mimi 32 codebooks** | 400 | **+0.028** | **+0.000 / +0.000** | **+0.000** | **0.99 / 0.99 / 0.99** |
+| SNAC 24 kHz | 83 | +0.206 | +0.121 / +0.040 | +0.003 | 0.93 / 0.94 / 0.96 |
+
+* French survives every codec; **Arabic and Darija do not survive the low-bitrate ones** (emphatic,
+  pharyngeal and uvular consonants are what get lost). Mimi-8 and SNAC make ~half of the Arabic and
+  69–88 % of the Darija clips clearly worse; Mimi-32 is near-lossless in all three languages.
+* **Decision: Mimi.** Tokenise the data with all 32 codebooks (residual: the first k are a valid
+  lower-bitrate code), and use a Moshi-style depth transformer so the main LM still steps at
+  12.5 Hz whatever the number of codebooks. How many codebooks to model (8 / 16 / 32) is a training
+  setting, to be tuned on Darija intelligibility.
+
+### Mimi tokens (voice-model training data)
+
+`python -m codec.tokenize_mimi` turns every prepared **training** source (never Casablanca) into
+`C:\Users\seddi\darija_data\tokens\mimi\<source>\<shard>.npy` (int16 `[32, frames]`, 12.5 frames/s,
+clips concatenated) + `<shard>.jsonl` (`id, lang, spk, raw, dur, off, n`). Read with
+`codec/tokens.py` (`load_token_index`, `TokenStore.get(rec, n_q)`). Resumable per shard; re-run it
+as the download queue adds shards.
+
+* Codes are exact and reproducible: TF32 is disabled (with it, codes changed with batch size from
+  the first frame) and each clip is zero-padded to whole 80 ms frames (otherwise the last frame
+  depended on padding). `--check` proves batched == one-at-a-time on real clips.
+* Most sources are 16 kHz, upsampled to Mimi's 24 kHz, so the voice has no content above 8 kHz.
+* `python -m codec.verify_tokens` decodes clips straight from the shards and compares Whisper CER
+  with the original audio (catches any offset/index error).
 
 ## Baselines on Casablanca-Algeria validation (300 clips, seed 0)
 
